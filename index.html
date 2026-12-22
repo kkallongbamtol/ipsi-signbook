@@ -115,6 +115,10 @@ body { font-size: 15px; line-height: 1.5; }
 .data-table th, .data-table td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
 .data-table th { background: #f7f8fa; color: var(--text-muted); font-weight: 600; }
 .data-table tr:hover { background: #fafbfd; }
+.data-table th.sortable { cursor: pointer; user-select: none; -webkit-user-select: none; white-space: nowrap; }
+.data-table th.sortable:hover, .data-table th.sorted { color: var(--gachon-navy); }
+.data-table th .sort-mark { font-size: 10px; margin-left: 3px; opacity: 0.45; }
+.data-table th.sorted .sort-mark { opacity: 1; }
 .signature-canvas {
   width: 100%; max-width: 480px; height: 200px;
   border: 2px dashed var(--line-strong); border-radius: 8px;
@@ -527,6 +531,14 @@ body { font-size: 15px; line-height: 1.5; }
               <option value="expected">참석 예정자 전체 (서명 없음 = 빈칸)</option>
             </select>
           </div>
+          <div class="col">
+            <label class="muted">명단 순서</label>
+            <select id="sb-sort">
+              <option value="">명단 등록순</option>
+              <option value="name">이름순</option>
+              <option value="dept">소속순 (같은 소속은 이름순)</option>
+            </select>
+          </div>
         </div>
         <div class="btn-row" style="margin-top: 8px">
           <button class="btn" onclick="sbPreview()">미리보기 생성</button>
@@ -656,7 +668,18 @@ body { font-size: 15px; line-height: 1.5; }
               <option value="">전체 그룹</option>
             </select>
           </div>
-          <div class="col"><span class="muted" id="ev-expected-count" style="font-size:12px"></span></div>
+          <div class="col">
+            <select id="ev-sort" onchange="renderExpectedList()" aria-label="참석 예정자 정렬" style="width:100%; padding:6px 10px; border:1px solid var(--line-strong); border-radius:6px">
+              <option value="name">이름순</option>
+              <option value="dept">소속순</option>
+              <option value="">명단 등록순</option>
+            </select>
+          </div>
+        </div>
+        <input id="ev-search" type="search" autocomplete="off" placeholder="이름·소속 검색 후 체크" oninput="renderExpectedList()" style="margin-bottom:6px">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 12px; margin-bottom:6px">
+          <span class="muted" id="ev-expected-count"></span>
+          <label style="margin:0; cursor:pointer"><input type="checkbox" id="ev-only-checked" onchange="renderExpectedList()" style="vertical-align:middle;margin-right:4px"><span style="vertical-align:middle">선택한 위원만 보기</span></label>
         </div>
         <div id="ev-expected-list" class="checkbox-list"></div>
       </div>
@@ -747,9 +770,11 @@ const state = {
   // iPad 스캔
   scan: { eventId: '', date: '', running: false, lastScanAt: 0, currentMember: null, html5: null },
   // 행사 모달
-  evModal: { editing: null, logoBase64: '' },
+  evModal: { editing: null, logoBase64: '', checked: {}, loaded: false },
   // 관리자
-  attend: { eventId: '', date: '' },
+  attend: { eventId: '', date: '', list: [], noShows: [] },
+  // 표 정렬 상태 (key가 빈 값이면 원래 순서)
+  sort: { roster: { key: '', dir: 1 }, attend: { key: '', dir: 1 }, noshow: { key: '', dir: 1 } },
   sb: { eventId: '', date: '' }
 };
 
@@ -844,6 +869,38 @@ function phoneLink(p) {
   const s = normalizePhone(p);
   if (!s) return '';
   return `<a href="tel:${s}" style="color:inherit;white-space:nowrap">${escapeHtml(formatPhone(s))}</a>`;
+}
+// ----- 명단 정렬 공통 -----
+const _koCollator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
+function _sortValue(m, key) {
+  if (key === 'groups') return (m.groups || []).join(',');
+  if (key === 'active') return m.active ? '0' : '1';
+  return String(m[key] == null ? '' : m[key]).trim();
+}
+// 원본 배열은 건드리지 않고 정렬된 사본 반환. 빈 값은 항상 맨 뒤, 동률은 이름순
+function sortMembers(list, key, dir) {
+  if (!key) return list.slice();
+  return list.slice().sort((a, b) => {
+    const x = _sortValue(a, key), y = _sortValue(b, key);
+    if (!x !== !y) return x ? -1 : 1;
+    return _koCollator.compare(x, y) * (dir || 1) || _koCollator.compare(a.name || '', b.name || '');
+  });
+}
+// 정렬 가능한 표 머리글. 탭할 때마다 오름차순 → 내림차순 → 원래 순서
+function sortTh(table, key, label) {
+  const st = state.sort[table];
+  const on = st.key === key;
+  const mark = on ? (st.dir > 0 ? '▲' : '▼') : '↕';
+  const aria = on ? (st.dir > 0 ? 'ascending' : 'descending') : 'none';
+  return `<th class="sortable${on ? ' sorted' : ''}" aria-sort="${aria}" onclick="toggleSort('${table}', '${key}')">${label}<span class="sort-mark">${mark}</span></th>`;
+}
+function toggleSort(table, key) {
+  const st = state.sort[table];
+  if (st.key !== key) { st.key = key; st.dir = 1; }
+  else if (st.dir > 0) st.dir = -1;
+  else { st.key = ''; st.dir = 1; }
+  if (table === 'roster') renderRoster();
+  else renderAttendTables();
 }
 function todayStr() {
   const d = new Date();
@@ -1392,13 +1449,15 @@ function renderRoster() {
     rows = rows.filter(m => (m.groups || []).indexOf(filterGroup) >= 0);
   }
   if (rows.length === 0) { wrap.innerHTML = '<div class="muted">조건에 맞는 위원이 없습니다.</div>'; return; }
+  rows = sortMembers(rows, state.sort.roster.key, state.sort.roster.dir);
+  const th = (key, label) => sortTh('roster', key, label);
   let html = `<table class="data-table"><thead><tr>
-    <th>위원ID</th><th>이름</th><th>소속</th><th>직책</th><th>그룹</th><th>연락처</th><th>이메일</th><th>상태</th><th></th>
+    ${th('memberId', '위원ID')}${th('name', '이름')}${th('dept', '소속')}${th('position', '직책')}${th('groups', '그룹')}<th>연락처</th><th>이메일</th>${th('active', '상태')}<th></th>
   </tr></thead><tbody>`;
   rows.forEach(m => {
     const groupTags = (m.groups || []).map(g => `<span class="tag tag-active" style="margin-right:2px">${escapeHtml(g)}</span>`).join('');
     html += `<tr>
-      <td>${escapeHtml(m.memberId || '<span class="muted">미부여</span>')}</td>
+      <td>${m.memberId ? escapeHtml(m.memberId) : '<span class="muted">미부여</span>'}</td>
       <td><b>${escapeHtml(m.name)}</b></td>
       <td>${escapeHtml(m.dept || '')}</td>
       <td>${escapeHtml(m.position || '')}</td>
@@ -1569,50 +1628,80 @@ function openEvent(ev) {
   document.getElementById('ev-logo-file').onchange = handleLogoUpload;
 
   // 참석 예정자 체크리스트
-  const expectedSet = {};
+  document.getElementById('ev-search').value = '';
+  document.getElementById('ev-only-checked').checked = false;
+  state.evModal.checked = {};
+  state.evModal.loaded = !ev;
+  renderExpectedList();
   if (ev) {
     callApi('getEventDetail', { pw: state.adminPw, eventId: ev.eventId }).then(res => {
-      if (res.ok) {
-        (res.expected || []).forEach(m => expectedSet[m.memberId] = true);
-        renderExpectedList(expectedSet);
-      }
+      if (!res.ok || document.getElementById('ev-id').value !== ev.eventId) return;
+      (res.expected || []).forEach(m => { state.evModal.checked[m.memberId] = true; });
+      state.evModal.loaded = true;
+      renderExpectedList();
     });
-  } else {
-    renderExpectedList(expectedSet);
   }
   document.getElementById('modal-event-msg').innerHTML = '';
   document.getElementById('modal-event').classList.remove('hidden');
 }
 
-function renderExpectedList(checked) {
+// 선택 상태는 state.evModal.checked에 보관 — 검색·필터로 화면에서 가려져도 선택이 유지됨
+function renderExpectedList() {
   const wrap = document.getElementById('ev-expected-list');
+  const checked = state.evModal.checked;
+  if (!state.evModal.loaded) {
+    wrap.innerHTML = '<div class="muted">참석 예정자를 불러오는 중입니다.</div>';
+    document.getElementById('ev-expected-count').textContent = '';
+    return;
+  }
   const filterGroup = (document.getElementById('ev-filter-group').value || '').trim();
-  const candidates = state.roster.filter(m => {
-    if (!m.active) return false;
+  const q = document.getElementById('ev-search').value.toLowerCase().trim();
+  const onlyChecked = document.getElementById('ev-only-checked').checked;
+  const candidates = sortMembers(state.roster.filter(m => {
+    if (!m.active && !checked[m.memberId]) return false;
+    if (onlyChecked && !checked[m.memberId]) return false;
     if (filterGroup && (m.groups || []).indexOf(filterGroup) < 0) return false;
+    if (q && !(m.name || '').toLowerCase().includes(q) && !(m.dept || '').toLowerCase().includes(q)) return false;
     return true;
-  });
+  }), document.getElementById('ev-sort').value);
   let html = `<label style="display:block;padding:6px 4px;border-bottom:1px solid var(--line);padding-bottom:6px;cursor:pointer">
-    <input type="checkbox" id="ev-check-all" onchange="evToggleAll(this.checked)" style="vertical-align:middle;margin-right:8px"><b style="vertical-align:middle">전체 선택 (필터 결과)</b>
+    <input type="checkbox" id="ev-check-all" onchange="evToggleAll(this.checked)" style="vertical-align:middle;margin-right:8px"><b style="vertical-align:middle">전체 선택 (아래 보이는 ${candidates.length}명)</b>
   </label>`;
   candidates.forEach(m => {
-    const c = checked[m.memberId] ? 'checked' : '';
-    const groupTags = (m.groups || []).map(g => `<span class="tag tag-active" style="vertical-align:middle;margin-left:4px;font-size:10px">${escapeHtml(g)}</span>`).join('');
-    html += `<label style="display:block;padding:6px 4px;cursor:pointer"><input type="checkbox" class="ev-mid" value="${m.memberId}" ${c} style="vertical-align:middle;margin-right:8px"><span style="vertical-align:middle">${escapeHtml(m.name)} <span class="muted">${escapeHtml(m.dept || '')}${m.position ? ' · ' + escapeHtml(m.position) : ''}</span>${groupTags}</span></label>`;
+    const c = !m.memberId ? 'disabled' : (checked[m.memberId] ? 'checked' : '');
+    const groupTags = (m.groups || []).map(g => `<span class="tag tag-active" style="vertical-align:middle;margin-left:4px;font-size:10px">${escapeHtml(g)}</span>`).join('')
+      + (m.active ? '' : '<span class="tag tag-inactive">비활성</span>')
+      + (m.memberId ? '' : '<span class="tag tag-inactive">위원ID 미부여</span>');
+    html += `<label style="display:block;padding:6px 4px;cursor:pointer"><input type="checkbox" class="ev-mid" value="${escapeHtml(m.memberId)}" ${c} onchange="evToggleOne(this)" style="vertical-align:middle;margin-right:8px"><span style="vertical-align:middle">${escapeHtml(m.name)} <span class="muted">${escapeHtml(m.dept || '')}${m.position ? ' · ' + escapeHtml(m.position) : ''}</span>${groupTags}</span></label>`;
   });
+  if (candidates.length === 0) html += '<div class="muted" style="padding:6px 4px">조건에 맞는 위원이 없습니다.</div>';
   wrap.innerHTML = html;
-  document.getElementById('ev-expected-count').textContent = `후보 ${candidates.length}명`;
+  evSyncCount();
 }
-function evToggleAll(v) { document.querySelectorAll('.ev-mid').forEach(el => el.checked = v); }
+// 저장 대상 위원ID — 화면 정렬과 무관하게 항상 마스터 명단 순서
+function evCheckedIds() {
+  return state.roster.filter(m => m.memberId && state.evModal.checked[m.memberId]).map(m => m.memberId);
+}
+function evSyncCount() {
+  const boxes = Array.from(document.querySelectorAll('.ev-mid:not(:disabled)'));
+  document.getElementById('ev-check-all').checked = boxes.length > 0 && boxes.every(el => el.checked);
+  document.getElementById('ev-expected-count').innerHTML =
+    `<b style="color:var(--gachon-navy)">총 ${evCheckedIds().length}명 선택</b> · 현재 목록 ${document.querySelectorAll('.ev-mid').length}명`;
+}
+function evToggleOne(el) {
+  if (el.checked) state.evModal.checked[el.value] = true;
+  else delete state.evModal.checked[el.value];
+  evSyncCount();
+}
+function evToggleAll(v) {
+  document.querySelectorAll('.ev-mid:not(:disabled)').forEach(el => { el.checked = v; evToggleOne(el); });
+}
 function evApplyGroupFilter() {
-  // 현재 체크된 ID 보존
-  const checked = {};
-  document.querySelectorAll('.ev-mid:checked').forEach(el => { checked[el.value] = true; });
   // 필터 그룹이 있고, 헤더 라벨이 비어있으면 자동 채움
   const filterGroup = (document.getElementById('ev-filter-group').value || '').trim();
   const headerInp = document.getElementById('ev-header-group');
   if (filterGroup && !headerInp.value.trim()) headerInp.value = filterGroup;
-  renderExpectedList(checked);
+  renderExpectedList();
 }
 
 function handleLogoUpload(ev) {
@@ -1641,6 +1730,10 @@ function saveEvent() {
   if (dates.length === 0) {
     document.getElementById('modal-event-msg').innerHTML = '<div class="alert alert-warn">날짜 1개 이상</div>'; return;
   }
+  // 기존 예정자를 못 불러온 상태로 저장하면 명단이 비워지므로 차단
+  if (!state.evModal.loaded) {
+    document.getElementById('modal-event-msg').innerHTML = '<div class="alert alert-warn">참석 예정자를 불러오지 못했습니다. 창을 닫고 다시 열어 주세요.</div>'; return;
+  }
   const formOpts = {
     orientation: document.getElementById('ev-orientation').value,
     columns: document.getElementById('ev-cols').value.split(','),
@@ -1650,7 +1743,7 @@ function saveEvent() {
     filterGroup: document.getElementById('ev-filter-group').value.trim(),
     logo: state.evModal.logoBase64 || ''
   };
-  const memberIds = Array.from(document.querySelectorAll('.ev-mid:checked')).map(el => el.value);
+  const memberIds = evCheckedIds();
 
   const params = {
     pw: state.adminPw,
@@ -1739,44 +1832,56 @@ function loadAttendance() {
     const total = (att.list.length + no.list.length);
     document.getElementById('attend-summary').innerHTML =
       `<b>${escapeHtml(date)}</b> · 예정 ${total}명 / 출석 <b style="color:var(--success)">${att.list.length}</b>명 / 미참석 <b style="color:var(--error)">${no.list.length}</b>명`;
-    let html = '';
-    html += '<h3 style="color:var(--success);font-size:15px">출석 ' + att.list.length + '명</h3>';
-    if (att.list.length === 0) html += '<div class="muted">없음</div>';
-    else {
-      html += '<table class="data-table"><thead><tr><th>이름</th><th>소속</th><th>직책</th><th>체크인</th><th>방식</th><th>서명</th><th></th></tr></thead><tbody>';
-      att.list.forEach(a => {
-        html += `<tr>
-          <td><b>${escapeHtml(a.name)}</b></td>
-          <td>${escapeHtml(a.dept || '')}</td>
-          <td>${escapeHtml(a.position || '')}</td>
-          <td>${escapeHtml(a.checkInAt)}</td>
-          <td>${escapeHtml(a.method)}</td>
-          <td>${a.sign ? '<img src="' + a.sign + '" style="height:32px">' : ''}</td>
-          <td><button class="btn btn-danger btn-sm" onclick='deleteAttRow("${a.memberId}", "${a.name}")'>삭제</button></td>
-        </tr>`;
-      });
-      html += '</tbody></table>';
-    }
-    html += '<h3 style="color:var(--error);font-size:15px;margin-top:20px">미참석 ' + no.list.length + '명</h3>';
-    if (no.list.length === 0) html += '<div class="muted">없음</div>';
-    else {
-      html += '<table class="data-table"><thead><tr><th>이름</th><th>소속</th><th>직책</th><th>연락처</th><th>이메일</th></tr></thead><tbody>';
-      no.list.forEach(m => {
-        html += `<tr>
-          <td><b>${escapeHtml(m.name)}</b></td>
-          <td>${escapeHtml(m.dept || '')}</td>
-          <td>${escapeHtml(m.position || '')}</td>
-          <td>${phoneLink(m.phone)}</td>
-          <td>${escapeHtml(m.email || '')}</td>
-        </tr>`;
-      });
-      html += '</tbody></table>';
-      html += `<div class="btn-row" style="margin-top:10px">
-        <button class="btn btn-gold" onclick="sendNoShowMail()">미참석자에게 알림 메일 발송</button>
-      </div>`;
-    }
-    document.getElementById('attend-tables').innerHTML = html;
+    state.attend.list = att.list;
+    state.attend.noShows = no.list;
+    renderAttendTables();
   });
+}
+
+// 출석·미참석 표 렌더 — 정렬만 바꿀 때는 서버 재조회 없이 다시 그림
+function renderAttendTables() {
+  const so = state.sort;
+  const attended = sortMembers(state.attend.list, so.attend.key, so.attend.dir);
+  const noShows = sortMembers(state.attend.noShows, so.noshow.key, so.noshow.dir);
+  const ath = (key, label) => sortTh('attend', key, label);
+  const nth = (key, label) => sortTh('noshow', key, label);
+  let html = '';
+  html += '<h3 style="color:var(--success);font-size:15px">출석 ' + attended.length + '명</h3>';
+  if (attended.length === 0) html += '<div class="muted">없음</div>';
+  else {
+    html += '<table class="data-table"><thead><tr>' + ath('name', '이름') + ath('dept', '소속') + ath('position', '직책') + ath('checkInAt', '체크인') + '<th>방식</th><th>서명</th><th></th></tr></thead><tbody>';
+    attended.forEach(a => {
+      html += `<tr>
+        <td><b>${escapeHtml(a.name)}</b></td>
+        <td>${escapeHtml(a.dept || '')}</td>
+        <td>${escapeHtml(a.position || '')}</td>
+        <td>${escapeHtml(a.checkInAt)}</td>
+        <td>${escapeHtml(a.method)}</td>
+        <td>${a.sign ? '<img src="' + a.sign + '" style="height:32px">' : ''}</td>
+        <td><button class="btn btn-danger btn-sm" onclick='deleteAttRow("${a.memberId}", "${a.name}")'>삭제</button></td>
+      </tr>`;
+    });
+    html += '</tbody></table>';
+  }
+  html += '<h3 style="color:var(--error);font-size:15px;margin-top:20px">미참석 ' + noShows.length + '명</h3>';
+  if (noShows.length === 0) html += '<div class="muted">없음</div>';
+  else {
+    html += '<table class="data-table"><thead><tr>' + nth('name', '이름') + nth('dept', '소속') + nth('position', '직책') + '<th>연락처</th><th>이메일</th></tr></thead><tbody>';
+    noShows.forEach(m => {
+      html += `<tr>
+        <td><b>${escapeHtml(m.name)}</b></td>
+        <td>${escapeHtml(m.dept || '')}</td>
+        <td>${escapeHtml(m.position || '')}</td>
+        <td>${phoneLink(m.phone)}</td>
+        <td>${escapeHtml(m.email || '')}</td>
+      </tr>`;
+    });
+    html += '</tbody></table>';
+    html += `<div class="btn-row" style="margin-top:10px">
+      <button class="btn btn-gold" onclick="sendNoShowMail()">미참석자에게 알림 메일 발송</button>
+    </div>`;
+  }
+  document.getElementById('attend-tables').innerHTML = html;
 }
 
 // 출석 현황 새로고침 — 선택된 행사·날짜 그대로 출석/미참석 재조회
@@ -1857,6 +1962,7 @@ function sbPreview() {
         return cell && (cell.sign || cell.time);
       }));
     }
+    members = sortMembers(members, document.getElementById('sb-sort').value);
     renderSignbookPage(res.event, opts, members, dates, matrix);
   });
 }
